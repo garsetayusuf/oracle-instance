@@ -1,133 +1,108 @@
 # OCI ARM retry launcher
 
-This folder contains `retry.sh`, a small OCI CLI loop for creating an Always Free ARM instance with the `VM.Standard.A1.Flex` shape. Its per-instance resource policy is capped at **2 OCPUs and 12 GB RAM**; lower values are allowed, but higher values are rejected before OCI is called.
+Oracle's Always Free ARM allowance — up to 4 OCPUs and 24 GB of `VM.Standard.A1.Flex` — is capacity-constrained in most regions. `oci compute instance launch` fails with `Out of host capacity` and there is no queue. This is a 200-line Bash loop that keeps trying until the instance exists: no Terraform, no SDK, no daemon.
 
-The script now avoids the common primary VNIC error where OCI refuses `--assign-public-ip true` because the selected subnet is private. By default it selects the first subnet with `prohibit-public-ip-on-vnic=false`.
+It exists because the manual version of this job is a `while true` you paste from a forum thread, and that version usually gets three things wrong. This one doesn't.
 
-## 1. Install the OCI CLI
+## What it fixes
 
-macOS with Homebrew:
+| Trap | What this script does |
+|---|---|
+| Asking for more than the free allowance | Caps `ocpus` at 2 and `memoryInGBs` at 12, validated before OCI is called. Lower values are allowed; higher are rejected locally. |
+| OCI refuses `--assign-public-ip true` because the auto-selected subnet is private | Picks the first subnet whose `prohibit-public-ip-on-vnic` is `false`, then re-checks the subnet it is about to use. |
+| Hammering the API during a rate-limit window | Distinct backoff for `TooManyRequests` (default 300s) vs. ordinary "no capacity" (default 120s). |
+| Retrying errors that will never succeed | `InvalidParameter`, `NotAuthorizedOrNotFound`, `LimitExceeded` and `Authorization failed` abort immediately with the real message. |
+| The OCI CLI silently retrying underneath your loop | Launches with `--max-retries 0`; the loop is the retry strategy. |
+
+## Requirements
+
+- [OCI CLI](https://docs.oracle.com/iaas/Content/API/SDKDocs/cliinstall.htm) — `brew install oci-cli`, or Oracle's installer script
+- A configured profile — `oci setup config`, producing `~/.oci/config`
+- An SSH public key (defaults to `~/.ssh/id_rsa.pub`)
+- Bash 4+, `awk` — macOS and Linux
+
+## Setup
 
 ```bash
-brew update
+# 1. CLI + profile
 brew install oci-cli
-oci --version
-```
-
-Linux or macOS with Oracle's installer:
-
-```bash
-bash -c "$(curl -L https://raw.githubusercontent.com/oracle/oci-cli/master/scripts/install/install.sh)"
-exec "$SHELL"
-oci --version
-```
-
-Official docs:
-
-- https://docs.oracle.com/iaas/Content/API/SDKDocs/cliinstall.htm
-- https://docs.oracle.com/iaas/Content/API/SDKDocs/cliconfigure.htm
-
-## 2. Configure OCI CLI
-
-Run the interactive setup:
-
-```bash
 oci setup config
-```
+oci iam region list --output table          # sanity check
 
-You will need these values from the OCI Console:
-
-- Tenancy OCID
-- User OCID
-- Region, for example `ap-batam-1`
-- API key fingerprint
-- Private key path, usually created by the setup wizard
-
-After setup, test the profile:
-
-```bash
-oci iam region list --output table
-oci iam availability-domain list --compartment-id "$(awk -F= '/^tenancy=/{print $2}' ~/.oci/config)" --output table
-```
-
-## 3. Create or check your SSH key
-
-The script defaults to `~/.ssh/id_rsa.pub`.
-
-```bash
+# 2. SSH key, if you don't have one
 test -f ~/.ssh/id_rsa.pub || ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa
-```
 
-To use a different key:
-
-```bash
-SSH_PUBLIC_KEY_FILE="$HOME/.ssh/id_ed25519.pub" ./retry.sh
-```
-
-## 4. Check networking
-
-The instance needs a subnet. For SSH from the internet, use a public subnet.
-
-List subnets:
-
-```bash
+# 3. Confirm you have a public subnet
 COMPARTMENT_ID="$(awk -F= '/^tenancy=/{print $2}' ~/.oci/config)"
-oci network subnet list \
-  --compartment-id "$COMPARTMENT_ID" \
-  --all \
-  --query 'data[].{name:"display-name",id:id,private:"prohibit-public-ip-on-vnic"}' \
-  --output table
+oci network subnet list --compartment-id "$COMPARTMENT_ID" --all \
+  --query 'data[].{name:"display-name",id:id,private:"prohibit-public-ip-on-vnic"}' --output table
 ```
 
-Use a subnet where `private` is `False`, or run with `ASSIGN_PUBLIC_IP=false` if you intentionally want a private instance.
-
-## 5. Run the retry script
-
-From the folder that contains `retry.sh`:
+## Run
 
 ```bash
 chmod +x retry.sh
-DRY_RUN=true ./retry.sh
-./retry.sh
+DRY_RUN=true ./retry.sh     # prints the exact launch command, creates nothing
+./retry.sh                  # loop until the instance exists
 ```
 
-Useful overrides:
+Leave it running — in a `tmux`/`screen` window or under `nohup` — and stop it with `Ctrl+C` once it reports success. The script traps `SIGINT` and exits cleanly.
+
+## Environment overrides
+
+Everything below is optional and read from the environment:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OCPUS` | `2` | OCPUs per instance, max 2 |
+| `MEMORY` | `12` | GB of RAM, max 12 |
+| `PROFILE` | `DEFAULT` | `~/.oci/config` profile |
+| `COMPARTMENT_ID` | tenancy from profile | Where the instance is created |
+| `SUBNET_ID` | first public subnet | Skip subnet auto-selection |
+| `AD` | first availability domain | Target a specific AD |
+| `IMAGE_ID` | newest Canonical Ubuntu 22.04 ARM | Override the image |
+| `DISPLAY_NAME` | `free-arm` | Instance display name |
+| `ASSIGN_PUBLIC_IP` | `true` | Set `false` for a private instance |
+| `SSH_PUBLIC_KEY_FILE` | `~/.ssh/id_rsa.pub` | Key installed on the instance |
+| `SLEEP_SECONDS` | `120` | Wait between capacity retries |
+| `RATE_LIMIT_SLEEP_SECONDS` | `300` | Wait after `TooManyRequests` |
+| `SHAPE_CONFIG_FILE` | `shape.json` | Where the shape config is written |
+| `DRY_RUN` | `false` | Print the command, launch nothing |
 
 ```bash
 DRY_RUN=true ./retry.sh
 OCPUS=1 MEMORY=6 ./retry.sh
-PROFILE=DEFAULT ./retry.sh
-COMPARTMENT_ID="ocid1.compartment..." ./retry.sh
-SUBNET_ID="ocid1.subnet..." ./retry.sh
-DISPLAY_NAME="free-arm-1" ./retry.sh
-ASSIGN_PUBLIC_IP=false ./retry.sh
+DISPLAY_NAME="free-arm-1" ASSIGN_PUBLIC_IP=false ./retry.sh
 SLEEP_SECONDS=180 RATE_LIMIT_SLEEP_SECONDS=600 ./retry.sh
 ```
 
-Stop the loop with `Ctrl+C`.
+If the free allowance is 4 OCPUs / 24 GB in your tenancy, this launcher gives you one 2/12 instance; run it twice, with different `DISPLAY_NAME` values, for the second.
 
-## 6. After success
+## How it works
 
-Get the instance public IP:
+1. Validates `oci` on `PATH`, `~/.oci/config`, the SSH key, and the resource caps — all locally, before any API call.
+2. Resolves the compartment from the profile's tenancy, then the subnet (public-capable when a public IP was requested), the newest Ubuntu 22.04 ARM image, and the first availability domain.
+3. Writes `{"ocpus":N,"memoryInGBs":M}` to `shape.json`, since `--shape-config` takes a file, not inline JSON.
+4. Prints the fully resolved launch command, then calls `oci compute instance launch` with `--max-retries 0`.
+5. On success, breaks. On a known-fatal error, exits with OCI's own message. Otherwise sleeps and tries again.
+
+After it succeeds:
 
 ```bash
-INSTANCE_ID="$(oci compute instance list \
-  --compartment-id "$(awk -F= '/^tenancy=/{print $2}' ~/.oci/config)" \
-  --display-name free-arm \
-  --query 'data[0].id' \
-  --raw-output)"
-
-VNIC_ID="$(oci compute vnic-attachment list \
-  --compartment-id "$(awk -F= '/^tenancy=/{print $2}' ~/.oci/config)" \
-  --instance-id "$INSTANCE_ID" \
-  --query 'data[0]."vnic-id"' \
-  --raw-output)"
-
+INSTANCE_ID="$(oci compute instance list --compartment-id "$COMPARTMENT_ID" \
+  --display-name free-arm --query 'data[0].id' --raw-output)"
+VNIC_ID="$(oci compute vnic-attachment list --compartment-id "$COMPARTMENT_ID" \
+  --instance-id "$INSTANCE_ID" --query 'data[0]."vnic-id"' --raw-output)"
 oci network vnic get --vnic-id "$VNIC_ID" --query 'data."public-ip"' --raw-output
-```
-
-Connect:
-
-```bash
 ssh ubuntu@PUBLIC_IP_HERE
 ```
+
+## Notes
+
+- Nothing is stored except `shape.json`; no state file means no "already running" bookkeeping. One invocation = one instance.
+- The loop is intentionally dumb. Compute capacity frees up unpredictably, so a fixed 2-minute poll is about as good as exponential backoff and much easier to reason about.
+- `LimitExceeded` is treated as fatal — it means the allowance is already spent, not that capacity is missing.
+
+## License
+
+MIT
