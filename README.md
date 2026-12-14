@@ -1,6 +1,6 @@
 # OCI ARM retry launcher
 
-Oracle's Always Free ARM allowance — up to 4 OCPUs and 24 GB of `VM.Standard.A1.Flex` — is capacity-constrained in most regions. `oci compute instance launch` fails with `Out of host capacity` and there is no queue. This is a 200-line Bash loop that keeps trying until the instance exists: no Terraform, no SDK, no daemon.
+Oracle's Always Free ARM allowance — `VM.Standard.A1.Flex`, 2 OCPUs and 12 GB total (expressed as 1,500 OCPU hours and 9,000 GB hours per month) — is capacity-constrained in most regions. `oci compute instance launch` fails with `Out of host capacity` and there is no queue. This is a 200-line Bash loop that keeps trying until the instance exists: no Terraform, no SDK, no daemon.
 
 It exists because the manual version of this job is a `while true` you paste from a forum thread, and that version usually gets three things wrong. This one doesn't.
 
@@ -76,7 +76,7 @@ DISPLAY_NAME="free-arm-1" ASSIGN_PUBLIC_IP=false ./retry.sh
 SLEEP_SECONDS=180 RATE_LIMIT_SLEEP_SECONDS=600 ./retry.sh
 ```
 
-If the free allowance is 4 OCPUs / 24 GB in your tenancy, this launcher gives you one 2/12 instance; run it twice, with different `DISPLAY_NAME` values, for the second.
+The launcher's 2 OCPU / 12 GB request consumes the whole Always Free A1 allowance, so one successful run is the allowance; to split it, run with `OCPUS=1 MEMORY=6` twice, with different `DISPLAY_NAME` values.
 
 ## How it works
 
@@ -102,6 +102,10 @@ ssh ubuntu@PUBLIC_IP_HERE
 - Nothing is stored except `shape.json`; no state file means no "already running" bookkeeping. One invocation = one instance.
 - The loop is intentionally dumb. Compute capacity frees up unpredictably, so a fixed 2-minute poll is about as good as exponential backoff and much easier to reason about.
 - `LimitExceeded` is treated as fatal — it means the allowance is already spent, not that capacity is missing.
+
+## Idle instances get reclaimed
+
+Oracle considers an Always Free instance idle if, over 7 days, its 95th-percentile CPU utilization is under 20%, its network utilization is under 20%, and — for A1 shapes — its memory utilization is under 20%; idle Always Free instances may be reclaimed. This launcher only provisions the box; keeping it requires something legitimately running on it, or accepting the risk of reclamation.
 
 ## License
 
